@@ -214,7 +214,9 @@
 # =============================================================================
 #
 #  Open in a browser:
-#    http://<your-server-ip>:8080  (or http://10.8.0.1:8080 via VPN)
+#    https://<your-server-ip>:8080  (or https://10.8.0.1:8080 via VPN)
+#    The panel presents the TAK server's own certificate, so the browser
+#    warns until the TAK CA is trusted (same as 8443/8446).
 #
 #  Login with the admin password printed at the end of the install summary.
 #
@@ -293,7 +295,50 @@ success() { echo -e "${GREEN}[OK]${NC}    $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 die()     { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
+# ─── --panel-only: update the admin panel on a server that is already installed ─
+# The panel's source is the heredoc in section 13 of this script. This writes it
+# to /opt/takadmin/takadmin.py again and restarts the panel; the unit, the
+# passwords and everything else on the server are left alone. If the new panel
+# does not answer over HTTPS, the old file is put back.
+update_panel_only() {
+    local dir=/opt/takadmin unit=/etc/systemd/system/takadmin.service
+    local self="${BASH_SOURCE[0]}" new backup port i
+    [[ -f "$self" ]] || die "--panel-only needs the script as a file (not piped into bash)."
+    [[ -f "$dir/takadmin.py" && -f "$unit" ]] || die "No installed admin panel found ($dir/takadmin.py, $unit). Run the full installer instead."
+    new="$(mktemp)"
+    awk '/takadmin\.py" << .PYEOF.$/ {on=1; next} on && /^PYEOF$/ {exit} on' "$self" > "$new"
+    if [[ ! -s "$new" ]] || ! python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$new"; then
+        rm -f "$new"
+        die "Could not read the panel source out of $self — nothing changed."
+    fi
+    if cmp -s "$new" "$dir/takadmin.py"; then
+        rm -f "$new"
+        success "The admin panel is already this version — nothing changed."
+        return 0
+    fi
+    backup="$dir/takadmin.py.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -a "$dir/takadmin.py" "$backup"
+    install -m "$(stat -c %a "$dir/takadmin.py")" "$new" "$dir/takadmin.py"
+    rm -f "$new"
+    port="$(sed -n 's/^Environment=TAKADMIN_PORT=//p' "$unit" | tail -1)"
+    port="${port:-8080}"
+    info "Restarting the admin panel..."
+    systemctl restart takadmin || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 2
+        if systemctl is-active --quiet takadmin \
+           && timeout 5 openssl s_client -connect "127.0.0.1:${port}" </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+            success "Admin panel updated and answering over HTTPS on port ${port} (old file: $backup)."
+            return 0
+        fi
+    done
+    cp -a "$backup" "$dir/takadmin.py"
+    systemctl restart takadmin || true
+    die "The new panel did not answer over HTTPS on port ${port} — the old panel is back. See: journalctl -u takadmin"
+}
+
 # ─── CLI flags ───────────────────────────────────────────────────────────────
+PANEL_ONLY=no
 # OpenVPN is installed by default; pass --no-openvpn to skip it.
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -302,6 +347,7 @@ while [[ $# -gt 0 ]]; do
         --tak-ldap)      TAK_LDAP=yes ;;   # kept as an alias; --use-ldap now implies it
         --no-tak-ldap)   TAK_LDAP=no  ;;
         --no-cert-enrollment) CERT_ENROLLMENT=no ;;
+        --panel-only)    PANEL_ONLY=yes ;;
         --use-ldap)
             [[ $# -ge 3 ]] || die "--use-ldap requires at least two arguments: <ldap-url> <base-dn>\n  Example: --use-ldap ldap://10.8.0.2:389 \"dc=example,dc=com\" \"cn=admin,dc=example,dc=com\" \"secret\""
             USE_LDAP=yes
@@ -339,6 +385,10 @@ Options:
                                admin-dn and admin-pass are used for group lookup (recommended).
                                Example:
                                  --use-ldap ldap://10.8.0.2:389 "dc=example,dc=com" "cn=admin,dc=example,dc=com" "secret"
+  --panel-only                 Only update the RagTAK Admin Panel on a server that is
+                               already installed (new /opt/takadmin/takadmin.py and a
+                               restart). Nothing else is touched; the old panel is put
+                               back if the new one does not answer over HTTPS.
   -h, --help                   Show this help and exit.
 
 Environment variables (see README for the full list):
@@ -462,6 +512,10 @@ echo "============================================================"
 echo ""
 
 [[ $EUID -eq 0 ]] || die "Run as root: sudo bash $0"
+if [[ "$PANEL_ONLY" == "yes" ]]; then
+    update_panel_only
+    exit 0
+fi
 command -v apt-get &>/dev/null || die "Requires a Debian/Ubuntu-based system."
 
 if [[ "$USE_LDAP" == "yes" ]]; then
@@ -1118,6 +1172,8 @@ chmod 640 "\${CERT_DIR}/takserver.p12" "\${CERT_DIR}/takserver.jks"
 
 # Restart TAK only if it is already running (skip during initial install)
 systemctl is-active --quiet takserver && systemctl restart takserver || true
+# The admin panel presents the same certificate and reads it at start
+systemctl is-active --quiet takadmin && systemctl restart takadmin || true
 EOF
         chmod +x "$LE_DEPLOY"
 
@@ -1341,7 +1397,7 @@ cat > "${TAKADMIN_DIR}/takadmin.py" << 'PYEOF'
 #!/usr/bin/env python3
 """RagTAK Admin Panel — unified management for TAK Server and companion services."""
 
-import io, os, re, secrets, shutil, subprocess, tempfile, threading, time, uuid, zipfile
+import io, os, re, secrets, shutil, ssl, subprocess, sys, tempfile, threading, time, uuid, zipfile
 from functools import wraps
 from pathlib import Path
 from flask import (Flask, flash, jsonify, redirect, render_template_string,
@@ -1387,6 +1443,27 @@ VPN_IP       = os.environ.get('VPN_IP', '')
 # When OpenVPN is installed all services are VPN-only — use VPN IP for links.
 # Otherwise use SERVER_IP (machine IP or domain), never the raw WAN IP.
 HOST         = VPN_IP if os.environ.get('OPENVPN_INSTALLED') and VPN_IP else SERVER_IP or DOMAIN or PUBLIC_IP
+
+# ── TLS ───────────────────────────────────────────────────────────────────────
+# The panel is only served over HTTPS: the login form carries the admin's (LDAP)
+# password, and the pages show service passwords. By default it presents the TAK
+# server's own certificate, the one 8443/8446 use. TAKADMIN_CERT / TAKADMIN_KEY
+# point somewhere else (the installer sets them for Let's Encrypt). The TAK key
+# is encrypted with CERT_PASS; an unencrypted key ignores the password.
+TLS_CERT = os.environ.get('TAKADMIN_CERT') or f'{CERT_DIR}/{SERVER_NAME}.pem'
+TLS_KEY  = os.environ.get('TAKADMIN_KEY')  or f'{CERT_DIR}/{SERVER_NAME}.key'
+
+
+def tls_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(TLS_CERT, TLS_KEY, password=CERT_PASS)
+    return ctx
+
+
+# The session cookie is the login: never over plain HTTP, never readable by scripts.
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE='Lax')
 
 SERVICES = [
     ('takserver',          'TAK Server'),
@@ -2266,7 +2343,7 @@ T_INFO = page('''
     <tr><td style="color:var(--muted)">RTSP Video</td>  <td>rtsp://{{ host }}:{{ rtsp_port }}/&lt;stream-name&gt;</td></tr>
     <tr><td style="color:var(--muted)">Mumble</td>      <td>{{ host }}:{{ mumble_port }}</td></tr>
     <tr><td style="color:var(--muted)">Node-RED</td>    <td><a href="http://{{ host }}:{{ nodered_port }}" target="_blank">http://{{ host }}:{{ nodered_port }}</a></td></tr>
-    <tr><td style="color:var(--muted)">RagTAK</td>      <td><a href="http://{{ host }}:{{ takadmin_port }}" target="_blank">http://{{ host }}:{{ takadmin_port }}</a></td></tr>
+    <tr><td style="color:var(--muted)">RagTAK</td>      <td><a href="https://{{ host }}:{{ takadmin_port }}" target="_blank">https://{{ host }}:{{ takadmin_port }}</a></td></tr>
   </table>
 </div></div>
 
@@ -2532,7 +2609,14 @@ document.getElementById("qrModal").addEventListener("click", function(e) {
 if __name__ == '__main__':
     bind_host = os.environ.get('BIND_HOST', '0.0.0.0')
     port      = int(os.environ.get('TAKADMIN_PORT', '8080'))
-    app.run(host=bind_host, port=port, debug=False)
+    # HTTPS only. Without a usable certificate the panel does not start: it never
+    # falls back to plain HTTP, where the login would go over the network unencrypted.
+    try:
+        ctx = tls_context()
+    except OSError as e:        # also ssl.SSLError (wrong CERT_PASS, bad file)
+        sys.exit(f'RagTAK Admin Panel: cannot load the TLS certificate ({TLS_CERT}) '
+                 f'or its key ({TLS_KEY}): {e}. The panel is not served over plain HTTP.')
+    app.run(host=bind_host, port=port, debug=False, ssl_context=ctx)
 PYEOF
 
 # Secrets go in a root-only environment file, not into the unit. A unit in
@@ -2596,6 +2680,7 @@ Environment=NODERED_USER=${NODERED_USER}
 Environment=ADMIN_USER=${ADMIN_USER}
 Environment=SERVER_NAME=${SERVER_NAME}
 Environment=CERT_OUT_DIR=${CERT_OUT_DIR}
+$([[ "${USE_LE:-0}" == "1" ]] && printf 'Environment=TAKADMIN_CERT=/etc/letsencrypt/live/%s/fullchain.pem\nEnvironment=TAKADMIN_KEY=/etc/letsencrypt/live/%s/privkey.pem' "$DOMAIN" "$DOMAIN")
 
 [Install]
 WantedBy=multi-user.target
@@ -2848,7 +2933,7 @@ echo "    Enrollment : https://${OPENVPN_SUBNET}.1:${TAK_ENROLL_PORT}"
 echo "    RTSP Video : rtsp://${OPENVPN_SUBNET}.1:${RTSP_PORT}/<stream-name>"
 echo "    Mumble     : ${OPENVPN_SUBNET}.1:${MUMBLE_PORT}"
 echo "    Node-RED   : http://${OPENVPN_SUBNET}.1:${NODERED_PORT}"
-echo "    RagTak     : http://${OPENVPN_SUBNET}.1:${TAKADMIN_PORT}"
+echo "    RagTak     : https://${OPENVPN_SUBNET}.1:${TAKADMIN_PORT}"
 else
 echo "    Web Admin  : https://${SERVER_IP}:${TAK_ADMIN_PORT}"
 echo "    CoT/ATAK   : ssl://${SERVER_IP}:${TAK_COT_PORT}"
@@ -2857,7 +2942,7 @@ echo "    Enrollment : https://${SERVER_IP}:${TAK_ENROLL_PORT}"
 echo "    RTSP Video : rtsp://${SERVER_IP}:${RTSP_PORT}/<stream-name>"
 echo "    Mumble     : ${SERVER_IP}:${MUMBLE_PORT}"
 echo "    Node-RED   : http://${SERVER_IP}:${NODERED_PORT}"
-echo "    RagTak     : http://${SERVER_IP}:${TAKADMIN_PORT}"
+echo "    RagTak     : https://${SERVER_IP}:${TAKADMIN_PORT}"
 fi
 [[ $USE_LE -eq 1 ]] && \
 echo "" && \
@@ -2901,9 +2986,9 @@ echo "    Password   : ${NODERED_PASS}"
 echo ""
 echo -e "  ${CYAN}RagTak Admin Panel${NC}"
 if [[ "${INSTALL_OPENVPN:-no}" == "yes" ]]; then
-echo "    URL        : http://${OPENVPN_SUBNET}.1:${TAKADMIN_PORT}  (VPN only)"
+echo "    URL        : https://${OPENVPN_SUBNET}.1:${TAKADMIN_PORT}  (VPN only)"
 else
-echo "    URL        : http://${SERVER_IP}:${TAKADMIN_PORT}"
+echo "    URL        : https://${SERVER_IP}:${TAKADMIN_PORT}"
 fi
 echo "    Username   : Admin"
 echo "    Password   : ${TAKADMIN_PASS}"

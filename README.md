@@ -141,7 +141,7 @@ At the end of the script you will see a summary like this:
     CoT/ATAK   : ssl://192.168.1.11:8089
     Mumble     : 192.168.1.11:64738
     Node-RED   : http://192.168.1.11:1880
-    RagTak     : http://192.168.1.11:8080
+    RagTak     : https://192.168.1.11:8080
 
   Mumble
     Superuser  : SuperUser / <generated-password>
@@ -151,7 +151,7 @@ At the end of the script you will see a summary like this:
     Password   : <generated-password>
 
   RagTak Admin Panel
-    URL        : http://192.168.1.11:8080
+    URL        : https://192.168.1.11:8080
     Username   : Admin
     Password   : <generated-password>
 
@@ -185,8 +185,20 @@ certs/
 The admin panel is a web interface to manage your server after install. Open it at:
 
 ```
-http://<your-server-ip>:8080
+https://<your-server-ip>:8080
 ```
+
+The panel is served **only over HTTPS** (there is no plain-HTTP listener), because the login form carries your password and the pages show service passwords. It presents the TAK server's own certificate, the one ports 8443 and 8446 use, so the browser warns until the TAK CA is trusted (see *Connecting your browser*). With Let's Encrypt (`DOMAIN=…`) it presents that certificate instead. An old bookmark to `http://…:8080` no longer works: change it to `https://`.
+
+**QR codes for devices** point at the panel too (`https://…:8080/share/<token>`). A phone that does not trust the TAK CA yet shows a certificate warning before the download.
+
+**Updating the panel on a server that is already installed:** copy the new `install_tak.sh` to the server and run
+
+```bash
+sudo bash install_tak.sh --panel-only
+```
+
+It replaces `/opt/takadmin/takadmin.py` (the old file is kept next to it as `takadmin.py.bak-<time>`) and restarts the panel. Nothing else on the server is touched. If the new panel does not answer over HTTPS, the old one is put back.
 
 Log in with `Admin` and the password printed in the install summary.
 
@@ -315,7 +327,7 @@ Client config files (one per device) are in the `certs/` folder:
 ### Admin panel and Node-RED when using OpenVPN
 
 Once connected to VPN:
-- RagTAK Admin Panel: `http://10.8.0.1:8080`
+- RagTAK Admin Panel: `https://10.8.0.1:8080`
 - Node-RED: `http://10.8.0.1:1880`
 
 ---
@@ -401,6 +413,7 @@ You can override any of these before running the script:
 | `NODERED_PASS` | *(auto-generated)* | Node-RED login password |
 | `TAKADMIN_PORT` | `8080` | RagTak Admin Panel port |
 | `TAKADMIN_PASS` | *(auto-generated)* | RagTak Admin Panel password |
+| `TAKADMIN_CERT` / `TAKADMIN_KEY` | *(the TAK server certificate)* | Set in `takadmin.service` to give the panel another certificate and key (PEM). The installer sets them to the Let's Encrypt files when `DOMAIN` is used |
 | `TAK_ADMIN_PASS` | *(auto-generated)* | TAK web admin (port 8443) password for the `tak-admin` user |
 | `INSTALL_OPENVPN` | `yes` | Override the OpenVPN default (`--no-openvpn` flag takes precedence) |
 | `OPENVPN_PORT` | `1194` | OpenVPN listen port |

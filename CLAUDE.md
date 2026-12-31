@@ -57,6 +57,8 @@ The script is laid out as numbered sections (grep `^# ─── N\.` to jump bet
 The Python source is written verbatim to `/opt/takadmin/takadmin.py` by a single heredoc. Notes that aren't obvious from reading it:
 
 - Runs as root (needs `systemctl restart`, `UserManager.jar`, access to `/opt/tak/certs/files`).
+- **HTTPS only** (`tls_context()`, `app.run(..., ssl_context=ctx)`): the TAK server's certificate and key (`<CERT_DIR>/<SERVER_NAME>.pem`/`.key`, the key decrypted with `CERT_PASS`), or `TAKADMIN_CERT`/`TAKADMIN_KEY` (set in the unit for Let's Encrypt). Without a usable certificate the panel exits; it never falls back to plain HTTP. The certificate is read at start, so whatever replaces it must restart `takadmin` (the Let's Encrypt deploy hook does). The session cookie is `Secure`, `HttpOnly`, `SameSite=Lax`.
+- `--panel-only` (`update_panel_only`, defined above the CLI flags) reads the heredoc back out of the script itself with `awk` on the `takadmin.py" << 'PYEOF'` line. Keep that line and the closing `PYEOF` as they are.
 - All runtime config comes from systemd `Environment=…` lines in `/etc/systemd/system/takadmin.service` — edit the heredoc at both the Python side (`os.environ.get(...)`) and the systemd unit when adding new config.
 - `_share_tokens` is an in-process dict for the QR-code single-use download feature (15-min TTL, purged by a daemon thread). It does not survive restarts — acceptable, tokens are short-lived by design.
 - When `OPENVPN_INSTALLED` is set, the panel advertises `VPN_IP` (`10.8.0.1`) in bundle READMEs and download links rather than the public IP, because services are unreachable from the internet in that mode.
